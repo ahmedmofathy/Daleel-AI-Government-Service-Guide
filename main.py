@@ -6,13 +6,16 @@ from typing import List, Optional
 import re
 import faiss
 import numpy as np
-from functools import lru_cache
+from sentence_transformers import SentenceTransformer
 
 # ===============================
 # Language Detection
 # ===============================
 def detect_language(text: str) -> str:
-    """Detect language from text (Arabic or English)"""
+    """
+    Detect language from text (Arabic or English)
+    Returns: "AR" for Arabic, "EN" for English
+    """
     if re.search(r"[أ-ي]", text):
         return "AR"
     return "EN"
@@ -472,52 +475,27 @@ RAW_DATASET = [
 ]
 
 # ===============================
-# Lazy load model & FAISS
+# Prepare embeddings and FAISS index
 # ===============================
-@lru_cache(maxsize=1)
-def get_model():
-    from sentence_transformers import SentenceTransformer
-    print("Loading SentenceTransformer model...")
-    return SentenceTransformer("all-MiniLM-L6-v2")
+model = SentenceTransformer("all-MiniLM-L6-v2")
 
-@lru_cache(maxsize=1)
-def get_index_and_queries():
-    model = get_model()
-    texts = []
-    for item in RAW_DATASET:
-        for q in item["queries"]:
-            texts.append(q)
-    embeddings = model.encode(texts, convert_to_numpy=True)
-    dim = embeddings.shape[1]
-    index = faiss.IndexFlatIP(dim)
-    faiss.normalize_L2(embeddings)
-    index.add(embeddings)
-    print("FAISS index built with {} queries".format(len(texts)))
-    return index, texts
+# Build FAISS Index
+texts = []
+for item in RAW_DATASET:
+    for q in item["queries"]:
+        texts.append(q)
+
+EMBEDDINGS = model.encode(texts, convert_to_numpy=True)
+dim = EMBEDDINGS.shape[1]
+
+index = faiss.IndexFlatIP(dim)
+faiss.normalize_L2(EMBEDDINGS)
+index.add(EMBEDDINGS)
+ALL_QUERIES = texts
 
 # ===============================
-# Helper Functions
+# RAG Retrieval
 # ===============================
-def retrieve_service(user_query: str):
-    model = get_model()
-    index, ALL_QUERIES = get_index_and_queries()
-    query_embedding = model.encode([user_query], convert_to_numpy=True)
-    faiss.normalize_L2(query_embedding)
-    scores, indices = index.search(query_embedding, 1)
-    score = float(scores[0][0])
-    if score < 0.55:
-        return None, score
-    matched_query = ALL_QUERIES[indices[0][0]]
-    for item in RAW_DATASET:
-        if matched_query in item["queries"]:
-            return item, score
-    return None, score
-
-def get_all_services() -> List[str]:
-    return list(set([item["service"] for item in RAW_DATASET]))
-
-def get_all_categories() -> List[str]:
-    return list(set([item["category"] for item in RAW_DATASET]))
 
 # ===============================
 # FastAPI App
@@ -528,12 +506,32 @@ app = FastAPI(
     version="1.0.0"
 )
 
+# Allow CORS for mobile apps and web frontends
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"]
 )
+
+# ===============================
+# Startup Event
+# ===============================
+@app.on_event("startup")
+async def startup_event():
+    """Log API information on startup"""
+    print("\n" + "="*60)
+    print("🚀 Daleel – AI Government Service Guide")
+    print("="*60)
+    print("\n📍 API Endpoints:")
+    print("   • Base URL:           http://localhost:8000")
+    print("   • Swagger Docs:       http://localhost:8000/docs ✨")
+    print("   • ReDoc:              http://localhost:8000/redoc")
+    print("\n📝 Example Requests:")
+    print("   • Arabic:  http://localhost:8000/service?query=عايز استخرج بطاقة")
+    print("   • English: http://localhost:8000/service?query=I want a new ID")
+    print("\n✅ Server is running and ready to use!")
+    print("="*60 + "\n")
 
 # ===============================
 # Pydantic Models
@@ -556,48 +554,132 @@ class HealthResponse(BaseModel):
     model_loaded: bool
 
 # ===============================
+# Helper Functions
+# ===============================
+def retrieve_service(user_query: str):
+    """
+    Retrieve service information based on user query using semantic search
+    """
+    query_embedding = model.encode([user_query], convert_to_numpy=True)
+    faiss.normalize_L2(query_embedding)
+
+    scores, indices = index.search(query_embedding, 1)
+    score = float(scores[0][0])
+
+    # Confidence threshold
+    if score < 0.55:
+        return None, score
+
+    matched_query = ALL_QUERIES[indices[0][0]]
+
+    # Find the corresponding service in dataset
+    for item in RAW_DATASET:
+        if matched_query in item["queries"]:
+            return item, score
+
+    return None, score
+
+def get_all_services() -> List[str]:
+    """Get all available services"""
+    return list(set([item["service"] for item in RAW_DATASET]))
+
+def get_all_categories() -> List[str]:
+    """Get all available categories"""
+    return list(set([item["category"] for item in RAW_DATASET]))
+
+# ===============================
 # API Endpoints
 # ===============================
+
 @app.get("/health", response_model=HealthResponse)
 def health_check():
-    model_loaded = get_model() is not None
-    return {"status": "healthy", "model": "all-MiniLM-L6-v2", "model_loaded": model_loaded}
+    """Health check endpoint"""
+    return {
+        "status": "healthy",
+        "model": "all-MiniLM-L6-v2",
+        "model_loaded": model is not None
+    }
 
 @app.post("/service", response_model=Optional[ServiceResponse])
-def get_service(query: str = Query(...)):
-    if not query.strip():
+def get_service(query: str = Query(..., description="User request in Arabic or English")):
+    """
+    Get government service information based on user query
+    
+    Args:
+        query: User request/question
+    
+    Returns:
+        ServiceResponse with service details, steps, and required documents
+    """
+    if not query or len(query.strip()) == 0:
         return None
+    
     result, confidence = retrieve_service(query)
     language = detect_language(query)
+    
     if result is None:
         return None
+    
     return {
         "service": result["service"],
         "category": result["category"],
         "steps": result["steps"],
         "documents": result["documents"],
-        "confidence": round(confidence,2),
+        "confidence": round(confidence, 2),
         "language": language
     }
 
 @app.get("/service", response_model=Optional[ServiceResponse])
-def get_service_get(query: str = Query(...)):
-    return get_service(query)
+def get_service_get(query: str = Query(..., description="User request in Arabic or English")):
+    """
+    Get government service information based on user query (GET method)
+    """
+    if not query or len(query.strip()) == 0:
+        return None
+    
+    result, confidence = retrieve_service(query)
+    language = detect_language(query)
+    
+    if result is None:
+        return None
+    
+    return {
+        "service": result["service"],
+        "category": result["category"],
+        "steps": result["steps"],
+        "documents": result["documents"],
+        "confidence": round(confidence, 2),
+        "language": language
+    }
 
 @app.get("/services", response_model=ServiceListResponse)
 def get_services_list():
-    return {"services": get_all_services(), "categories": get_all_categories()}
+    """
+    Get list of all available services and categories
+    """
+    return {
+        "services": get_all_services(),
+        "categories": get_all_categories()
+    }
 
 @app.get("/categories")
 def get_categories():
-    return {"categories": get_all_categories()}
+    """Get all available categories"""
+    return {
+        "categories": get_all_categories()
+    }
 
 @app.post("/search")
-def search_service(query: str = Query(...)):
-    if not query.strip():
+def search_service(query: str = Query(..., description="Search query")):
+    """
+    Search for services with detailed matching
+    """
+    if not query or len(query.strip()) == 0:
         return {"error": "Query cannot be empty"}
+    
     result, confidence = retrieve_service(query)
     language = detect_language(query)
+    
     return {
         "query": query,
         "language": language,
@@ -606,8 +688,12 @@ def search_service(query: str = Query(...)):
         "service": result if result else None
     }
 
+# ===============================
+# Root endpoint
+# ===============================
 @app.get("/")
 def root():
+    """Root endpoint with API information"""
     return {
         "name": "Daleel – AI Government Service Guide",
         "version": "1.0.0",

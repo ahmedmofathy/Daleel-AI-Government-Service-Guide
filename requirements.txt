@@ -4,3 +4,4 @@ uvicorn
 pandas
 faiss-cpu
 sentence-transformers
+langdetect==1.0.9
